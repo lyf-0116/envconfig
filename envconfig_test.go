@@ -477,6 +477,117 @@ func TestPointerFieldBlank(t *testing.T) {
 	if s.SomePointer != nil {
 		t.Errorf("expected <nil>, got %q", *s.SomePointer)
 	}
+
+	if s.UrlPointer != nil {
+		t.Errorf("expected <nil>, got %#v", s.UrlPointer)
+	}
+}
+
+func TestUsageDoesNotAllocatePointerFields(t *testing.T) {
+	var s Specification
+	os.Clearenv()
+	var out strings.Builder
+	if err := Usagef("env_config", &s, &out, "{{range .}}{{usage_key .}}{{end}}"); err != nil {
+		t.Fatal(err)
+	}
+
+	if s.SomePointer != nil {
+		t.Errorf("expected <nil> after Usage, got %q", *s.SomePointer)
+	}
+	if s.UrlPointer != nil {
+		t.Errorf("expected <nil> after Usage, got %#v", s.UrlPointer)
+	}
+
+	os.Setenv("ENV_CONFIG_REQUIREDVAR", "foo")
+	if err := Process("env_config", &s); err != nil {
+		t.Fatal(err)
+	}
+	if s.UrlPointer != nil {
+		t.Errorf("expected <nil> after Process, got %#v", s.UrlPointer)
+	}
+}
+
+func TestPointerLoadingStates(t *testing.T) {
+	t.Run("unset", func(t *testing.T) {
+		var s Specification
+		os.Clearenv()
+		os.Setenv("ENV_CONFIG_REQUIREDVAR", "foo")
+		if err := Process("env_config", &s); err != nil {
+			t.Fatal(err)
+		}
+
+		if s.SomePointer != nil {
+			t.Errorf("expected <nil>, got %q", *s.SomePointer)
+		}
+		if s.SomePointerWithDefault == nil || *s.SomePointerWithDefault != "foo2baz" {
+			t.Errorf("expected default %q, got %#v", "foo2baz", s.SomePointerWithDefault)
+		}
+		if s.UrlPointer != nil {
+			t.Errorf("expected <nil>, got %#v", s.UrlPointer)
+		}
+	})
+
+	t.Run("empty", func(t *testing.T) {
+		var s Specification
+		os.Clearenv()
+		os.Setenv("ENV_CONFIG_REQUIREDVAR", "foo")
+		os.Setenv("ENV_CONFIG_SOMEPOINTER", "")
+		os.Setenv("ENV_CONFIG_SOMEPOINTERWITHDEFAULT", "")
+		os.Setenv("ENV_CONFIG_URLPOINTER", "")
+		if err := Process("env_config", &s); err != nil {
+			t.Fatal(err)
+		}
+
+		if s.SomePointer == nil || *s.SomePointer != "" {
+			t.Errorf("expected pointer to empty string, got %#v", s.SomePointer)
+		}
+		if s.SomePointerWithDefault == nil || *s.SomePointerWithDefault != "" {
+			t.Errorf("expected empty value to override default, got %#v", s.SomePointerWithDefault)
+		}
+		if s.UrlPointer == nil || s.UrlPointer.Value == nil {
+			t.Errorf("expected allocated CustomURL, got %#v", s.UrlPointer)
+		}
+	})
+
+	t.Run("default", func(t *testing.T) {
+		var s Specification
+		os.Clearenv()
+		os.Setenv("ENV_CONFIG_REQUIREDVAR", "foo")
+		if err := Process("env_config", &s); err != nil {
+			t.Fatal(err)
+		}
+
+		if s.SomePointerWithDefault == nil || *s.SomePointerWithDefault != "foo2baz" {
+			t.Errorf("expected default %q, got %#v", "foo2baz", s.SomePointerWithDefault)
+		}
+	})
+}
+
+func TestProcessErrorLeavesStructUnchanged(t *testing.T) {
+	type atomicSpec struct {
+		Nested *struct {
+			Good string
+			Bad  int
+		}
+		Direct string
+	}
+
+	var s atomicSpec
+	os.Clearenv()
+	os.Setenv("NESTED_GOOD", "good")
+	os.Setenv("NESTED_BAD", "not-an-int")
+	os.Setenv("DIRECT", "also-good")
+
+	err := Process("", &s)
+	if err == nil {
+		t.Fatal("expected parse error")
+	}
+	if s.Nested != nil {
+		t.Errorf("expected nested pointer to remain <nil>, got %#v", s.Nested)
+	}
+	if s.Direct != "" {
+		t.Errorf("expected direct field to remain empty, got %q", s.Direct)
+	}
 }
 
 func TestEmptyMapFieldOverride(t *testing.T) {

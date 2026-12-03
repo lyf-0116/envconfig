@@ -50,53 +50,44 @@ func (e *ParseError) Error() string {
 
 // varInfo maintains information about the configuration variable
 type varInfo struct {
-	Name  string
-	Alt   string
-	Key   string
-	Field reflect.Value
-	Tags  reflect.StructTag
+	Name      string
+	Alt       string
+	Key       string
+	FieldPath []int
+	Type      reflect.Type
+	Tags      reflect.StructTag
 }
 
 // GatherInfo gathers information about the specified struct
 func gatherInfo(prefix string, spec interface{}) ([]varInfo, error) {
-	s := reflect.ValueOf(spec)
-
-	if s.Kind() != reflect.Ptr {
+	typ := reflect.TypeOf(spec)
+	if typ == nil || typ.Kind() != reflect.Ptr || reflect.ValueOf(spec).IsNil() {
 		return nil, ErrInvalidSpecification
 	}
-	s = s.Elem()
-	if s.Kind() != reflect.Struct {
+	typ = typ.Elem()
+	if typ.Kind() != reflect.Struct {
 		return nil, ErrInvalidSpecification
 	}
-	typeOfSpec := s.Type()
 
 	// over allocate an info array, we will extend if needed later
-	infos := make([]varInfo, 0, s.NumField())
-	for i := 0; i < s.NumField(); i++ {
-		f := s.Field(i)
-		ftype := typeOfSpec.Field(i)
-		if !f.CanSet() || isTrue(ftype.Tag.Get("ignored")) {
-			continue
-		}
+	infos := make([]varInfo, 0, typ.NumField())
+	return gatherStruct(prefix, nil, typ, infos)
+}
 
-		for f.Kind() == reflect.Ptr {
-			if f.IsNil() {
-				if f.Type().Elem().Kind() != reflect.Struct {
-					// nil pointer to a non-struct: leave it alone
-					break
-				}
-				// nil pointer to struct: create a zero instance
-				f.Set(reflect.New(f.Type().Elem()))
-			}
-			f = f.Elem()
+func gatherStruct(prefix string, path []int, typ reflect.Type, infos []varInfo) ([]varInfo, error) {
+	for i := 0; i < typ.NumField(); i++ {
+		ftype := typ.Field(i)
+		if ftype.PkgPath != "" || isTrue(ftype.Tag.Get("ignored")) {
+			continue
 		}
 
 		// Capture information about the config variable
 		info := varInfo{
-			Name:  ftype.Name,
-			Field: f,
-			Tags:  ftype.Tag,
-			Alt:   strings.ToUpper(ftype.Tag.Get("envconfig")),
+			Name:      ftype.Name,
+			FieldPath: appendPath(path, i),
+			Type:      ftype.Type,
+			Tags:      ftype.Tag,
+			Alt:       strings.ToUpper(ftype.Tag.Get("envconfig")),
 		}
 
 		// Default to the field name as the env var name (will be upcased)
@@ -125,28 +116,34 @@ func gatherInfo(prefix string, spec interface{}) ([]varInfo, error) {
 			info.Key = fmt.Sprintf("%s_%s", prefix, info.Key)
 		}
 		info.Key = strings.ToUpper(info.Key)
-		infos = append(infos, info)
 
-		if f.Kind() == reflect.Struct {
-			// honor Decode if present
-			if decoderFrom(f) == nil && setterFrom(f) == nil && textUnmarshaler(f) == nil && binaryUnmarshaler(f) == nil {
-				innerPrefix := prefix
-				if !ftype.Anonymous {
-					innerPrefix = info.Key
-				}
-
-				embeddedPtr := f.Addr().Interface()
-				embeddedInfos, err := gatherInfo(innerPrefix, embeddedPtr)
-				if err != nil {
-					return nil, err
-				}
-				infos = append(infos[:len(infos)-1], embeddedInfos...)
-
-				continue
-			}
+		fieldType := info.Type
+		for fieldType.Kind() == reflect.Ptr {
+			fieldType = fieldType.Elem()
 		}
+		if fieldType.Kind() == reflect.Struct && !implementsInterface(fieldType) {
+			innerPrefix := prefix
+			if !ftype.Anonymous {
+				innerPrefix = info.Key
+			}
+
+			var err error
+			infos, err = gatherStruct(innerPrefix, info.FieldPath, fieldType, infos)
+			if err != nil {
+				return nil, err
+			}
+			continue
+		}
+		infos = append(infos, info)
 	}
 	return infos, nil
+}
+
+func appendPath(path []int, index int) []int {
+	p := make([]int, len(path)+1)
+	copy(p, path)
+	p[len(path)] = index
+	return p
 }
 
 // CheckDisallowed checks that no environment variables with the prefix are set
@@ -183,9 +180,27 @@ func CheckDisallowed(prefix string, spec interface{}) error {
 // Process populates the specified struct based on environment variables
 func Process(prefix string, spec interface{}) error {
 	infos, err := gatherInfo(prefix, spec)
+	if err != nil {
+		return err
+	}
 
+	resolved, err := resolveInfo(infos)
+	if err != nil {
+		return err
+	}
+
+	return applyInfo(spec, resolved)
+}
+
+type resolvedVar struct {
+	info  varInfo
+	value string
+	err   error
+}
+
+func resolveInfo(infos []varInfo) ([]resolvedVar, error) {
+	resolved := make([]resolvedVar, 0, len(infos))
 	for _, info := range infos {
-
 		// `os.Getenv` cannot differentiate between an explicitly set empty value
 		// and an unset value. `os.LookupEnv` is preferred to `syscall.Getenv`,
 		// but it is only available in go1.5 or newer. We're using Go build tags
@@ -207,24 +222,98 @@ func Process(prefix string, spec interface{}) error {
 				if info.Alt != "" {
 					key = info.Alt
 				}
-				return fmt.Errorf("required key %s missing value", key)
+				resolved = append(resolved, resolvedVar{
+					info: info,
+					err:  fmt.Errorf("required key %s missing value", key),
+				})
 			}
 			continue
 		}
 
-		err = processField(value, info.Field)
-		if err != nil {
+		resolved = append(resolved, resolvedVar{info: info, value: value})
+	}
+
+	return resolved, nil
+}
+
+func applyInfo(spec interface{}, resolved []resolvedVar) error {
+	root := reflect.ValueOf(spec).Elem()
+
+	// Convert every value before touching the destination. If any field fails
+	// to parse, the target struct is left completely unchanged.
+	staged := make([]reflect.Value, len(resolved))
+	for i, item := range resolved {
+		if item.err != nil {
+			return item.err
+		}
+
+		field, ok := fieldByPath(root, item.info.FieldPath, false)
+		if ok {
+			field = cloneField(field)
+		} else {
+			field = reflect.New(item.info.Type).Elem()
+		}
+		if field.Kind() == reflect.Ptr && field.IsNil() {
+			field.Set(reflect.New(field.Type().Elem()))
+		}
+
+		if err := processField(item.value, field); err != nil {
 			return &ParseError{
-				KeyName:   info.Key,
-				FieldName: info.Name,
-				TypeName:  info.Field.Type().String(),
-				Value:     value,
+				KeyName:   item.info.Key,
+				FieldName: item.info.Name,
+				TypeName:  item.info.Type.String(),
+				Value:     item.value,
 				Err:       err,
 			}
 		}
+		staged[i] = field
 	}
 
-	return err
+	for i, item := range resolved {
+		field, ok := fieldByPath(root, item.info.FieldPath, true)
+		if !ok {
+			return &ParseError{
+				KeyName:   item.info.Key,
+				FieldName: item.info.Name,
+				TypeName:  item.info.Type.String(),
+				Value:     item.value,
+				Err:       fmt.Errorf("cannot resolve field path"),
+			}
+		}
+		field.Set(staged[i])
+	}
+
+	return nil
+}
+
+func fieldByPath(root reflect.Value, path []int, allocate bool) (reflect.Value, bool) {
+	field := root
+	for _, index := range path[:len(path)-1] {
+		field = field.Field(index)
+		for field.Kind() == reflect.Ptr {
+			if field.IsNil() {
+				if !allocate {
+					return reflect.Value{}, false
+				}
+				field.Set(reflect.New(field.Type().Elem()))
+			}
+			field = field.Elem()
+		}
+	}
+	return field.Field(path[len(path)-1]), true
+}
+
+func cloneField(field reflect.Value) reflect.Value {
+	clone := reflect.New(field.Type()).Elem()
+	if field.Kind() == reflect.Ptr {
+		if !field.IsNil() {
+			clone.Set(reflect.New(field.Type().Elem()))
+			clone.Elem().Set(field.Elem())
+		}
+		return clone
+	}
+	clone.Set(field)
+	return clone
 }
 
 // MustProcess is the same as Process but panics if an error occurs
